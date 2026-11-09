@@ -1,24 +1,35 @@
-// follower_promini.cpp - Latchbeat Follower Firmware 
+// follower_promini.cpp - Team H03 Cross-Platform LatchBeat Follower Firmware (H-01 / H-03)
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Target: Arduino Pro Mini (ATmega328P, 3.3V, 8 MHz)
-// Supports all following follower types via MODULE_TYPE
-//   lb::TYPE_DEMO_BUTTON (0x01): Pushbutton on D3 to GND
-//   lb::TYPE_DEMO_POT    (0x02): 10k Potentiometer on A0 (0..3.3V)
-//   lb::TYPE_ENCODER     (0x03): Quadrature Rotary Encoder on D4 (CLK), D5 (DT), D6 (SW)
+// Compiles natively for BOTH:
+// ESP32 Dev Boards ([env:follower_esp32dev]) — Uses hardware 64-bit eFuse MAC UID!
+// Arduino Pro Mini 3.3V  ([env:follower_promini])  — Uses EEPROM-persisted 64-bit UID
+//
+// Supports all 3 Nov 12 Demo Follower Types via MODULE_TYPE:
+// lb::TYPE_DEMO_BUTTON (0x01): Pushbutton on P4 (ESP32) or D3 (Pro Mini) to GND
+// lb::TYPE_DEMO_POT    (0x02): 10k Potentiometer on P34 (ESP32) or A0 (Pro Mini)
+// lb::TYPE_ENCODER     (0x03): Rotary Encoder on P16/P17/P5 (ESP32) or D4/D5/D6 (Pro Mini)
 
 #include <Arduino.h>
 #include <Wire.h>
+#if !defined(ESP32)
 #include <EEPROM.h>
+#endif
 #include "pin_map.h"
 #include "lb_bus.h"
 
-// Select Module before flashing
-const uint8_t MODULE_TYPE = lb::TYPE_DEMO_BUTTON;  // Change to TYPE_DEMO_POT or TYPE_ENCODER
+// ---------------- Select Module Type Before Flashing ----------------
+#ifndef MODULE_TYPE_SELECT
+#define MODULE_TYPE_SELECT lb::TYPE_DEMO_BUTTON  // Or lb::TYPE_DEMO_POT / lb::TYPE_ENCODER
+#endif
+const uint8_t MODULE_TYPE = MODULE_TYPE_SELECT;
 const uint8_t FW_VERSION  = 0x01;
 
+#if !defined(ESP32)
 const uint8_t EEPROM_UID_ADDR    = 0;
 const uint8_t EEPROM_MARKER_ADDR = 8;
 const uint8_t EEPROM_MARKER      = 0x5A;
+#endif
 
 enum State : uint8_t { ST_WAIT_START, ST_UNASSIGNED, ST_BACKOFF, ST_ASSIGNED };
 volatile State state = ST_WAIT_START;
@@ -45,6 +56,14 @@ void alertAssert()  { digitalWrite(pins::PIN_ALERT, LOW); pinMode(pins::PIN_ALER
 void alertRelease() { pinMode(pins::PIN_ALERT, INPUT); }
 
 void loadOrCreateUid() {
+#if defined(ESP32)
+  // ESP32 has a factory-burned 64-bit unique eFuse MAC ID in silicon (Matrix #2 Winner!)
+  uint64_t chipId = ESP.getEfuseMac();
+  for (uint8_t i = 0; i < lb::UID_LEN; i++) {
+    uid[i] = (uint8_t)((chipId >> (i * 8)) & 0xFF);
+  }
+  uid[0] ^= MODULE_TYPE;  // Mix in module type so re-flashing changes identity cleanly
+#else
   if (EEPROM.read(EEPROM_MARKER_ADDR) == EEPROM_MARKER) {
     for (uint8_t i = 0; i < lb::UID_LEN; i++) uid[i] = EEPROM.read(EEPROM_UID_ADDR + i);
     return;
@@ -59,6 +78,7 @@ void loadOrCreateUid() {
     EEPROM.update(EEPROM_UID_ADDR + i, uid[i]);
   }
   EEPROM.update(EEPROM_MARKER_ADDR, EEPROM_MARKER);
+#endif
 }
 
 void buildBootFrame() {
@@ -76,12 +96,30 @@ unsigned long randomDelayMs(unsigned long lo, unsigned long hi) {
 void onReceiveHandler(int howMany);
 void onRequestHandler();
 
+void preloadEsp32SlaveBuffer() {
+#if defined(ESP32)
+  if (state == ST_UNASSIGNED || regPtr == lb::REG_IDENT) {
+    Wire.slaveWrite(bootFrame, lb::BOOT_FRAME_LEN);
+  } else {
+    uint8_t ev[lb::EVENTS_LEN] = {
+      evSeq, evButtons, (uint8_t)(evValue >> 8), (uint8_t)(evValue & 0xFF)
+    };
+    Wire.slaveWrite(ev, lb::EVENTS_LEN);
+  }
+#endif
+}
+
 void startI2C(uint8_t addr) {
-  Wire.begin(addr);
   Wire.onReceive(onReceiveHandler);
   Wire.onRequest(onRequestHandler);
+#if defined(ESP32)
+  Wire.begin(addr, pins::PIN_I2C_SDA, pins::PIN_I2C_SCL, 100000);
+  preloadEsp32SlaveBuffer();
+#else
+  Wire.begin(addr);
   digitalWrite(SDA, LOW);
   digitalWrite(SCL, LOW);
+#endif
   myAddr = addr;
 }
 
@@ -108,22 +146,32 @@ void onReceiveHandler(int howMany) {
     }
   } else if (state == ST_ASSIGNED) {
     regPtr = buf[0];
-    if (buf[0] == lb::REG_UNASSIGN) unassignRequested = true;
+    if (buf[0] == lb::REG_UNASSIGN) {
+      unassignRequested = true;
+    } else {
+      preloadEsp32SlaveBuffer();
+    }
   }
 }
 
 void onRequestHandler() {
   if (state == ST_UNASSIGNED) {
+#if !defined(ESP32)
     Wire.write(bootFrame, lb::BOOT_FRAME_LEN);
+#endif
     return;
   }
   if (regPtr == lb::REG_IDENT) {
+#if !defined(ESP32)
     Wire.write(bootFrame, lb::BOOT_FRAME_LEN);
+#endif
   } else {
+#if !defined(ESP32)
     uint8_t ev[lb::EVENTS_LEN] = {
       evSeq, evButtons, (uint8_t)(evValue >> 8), (uint8_t)(evValue & 0xFF)
     };
     Wire.write(ev, lb::EVENTS_LEN);
+#endif
     eventsRead = true;
   }
 }
@@ -136,7 +184,7 @@ void scanInputs() {
   unsigned long now = millis();
   bool changed = false;
 
-  // Scan pushbutton (D3 or encoder push-switch D6)
+  // 1. Scan pushbutton (P4 on ESP32 or D3 on Pro Mini) or encoder switch (P5 / D6)
   uint8_t rawBtn = ((digitalRead(pins::PIN_BUTTON) == LOW) ||
                     (digitalRead(pins::PIN_ENC_SW) == LOW)) ? 0x01 : 0x00;
   if (rawBtn != lastRawBtn) { lastRawBtn = rawBtn; lastBtnChange = now; }
@@ -145,16 +193,21 @@ void scanInputs() {
     changed = true;
   }
 
-  // Scan analog pot (if TYPE_DEMO_POT)
+  // 2. Scan analog pot (if TYPE_DEMO_POT)
   if (MODULE_TYPE == lb::TYPE_DEMO_POT) {
+#if defined(ESP32)
+    // ESP32 ADC is 12-bit (0..4095); shift >> 2 to match 10-bit (0..1023) protocol
+    uint16_t pot = (uint16_t)(analogRead(pins::PIN_POT) >> 2);
+#else
     uint16_t pot = (uint16_t)analogRead(pins::PIN_POT);
+#endif
     if (pot > lastPot + 8 || pot + 8 < lastPot) {
       lastPot = pot;
       changed = true;
     }
   }
 
-  // Scan quadrature rotary encoder (if TYPE_ENCODER)
+  // 3. Scan quadrature rotary encoder (if TYPE_ENCODER)
   if (MODULE_TYPE == lb::TYPE_ENCODER) {
     uint8_t encA = (uint8_t)digitalRead(pins::PIN_ENC_A);
     if (encA != lastEncA && encA == LOW) {
@@ -174,6 +227,7 @@ void scanInputs() {
     evValue   = lastPot;
     evSeq++;
     interrupts();
+    preloadEsp32SlaveBuffer();
     eventPending = true;
   }
 }
